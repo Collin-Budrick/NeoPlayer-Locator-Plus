@@ -1,6 +1,7 @@
 package sh.sit.plp.client;
 
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.DeltaTracker;
 import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.multiplayer.PlayerInfo;
@@ -37,11 +38,16 @@ public final class ClientState {
     private static final int NAME_PLAQUE_PADDING_Y = 2;
     private static final int NAME_PLAQUE_MARGIN = 2;
     private static final int NAME_PLAQUE_OVERLAP_THRESHOLD = 2;
+    private static final float HUD_OFFSET_TOTAL = 16.0F;
 
     private static final ReentrantLock RELATIVE_POSITIONS_LOCK = new ReentrantLock();
     private static final Map<UUID, RelativePlayerLocation> RELATIVE_POSITIONS = new HashMap<>();
     private static Vec3 lastUpdatePosition = Vec3.ZERO;
     private static boolean initialized;
+    private static float hudOffsetTarget;
+    private static float hudOffsetCurrent;
+    private static float hudOffsetLastDisplacement;
+    private static float hudOffsetLastVelocity;
 
     private ClientState() {
     }
@@ -106,32 +112,50 @@ public final class ClientState {
         return true;
     }
 
-    public static void render(GuiGraphics graphics) {
-        if (!initialized && RELATIVE_POSITIONS.isEmpty()) return;
-        if (!isBarVisible()) return;
+    public static float currentHudOffset() {
+        return hudOffsetCurrent;
+    }
+
+    public static void render(GuiGraphics graphics, DeltaTracker deltaTracker) {
+        if (!initialized && RELATIVE_POSITIONS.isEmpty()) {
+            updateHudOffset(0.0F, deltaTracker);
+            return;
+        }
+        if (!isBarVisible()) {
+            updateHudOffset(0.0F, deltaTracker);
+            return;
+        }
 
         Minecraft minecraft = Minecraft.getInstance();
         LocalPlayer player = minecraft.player;
-        if (player == null || minecraft.level == null) return;
+        if (player == null || minecraft.level == null) {
+            updateHudOffset(0.0F, deltaTracker);
+            return;
+        }
 
         ModConfig config = ConfigManager.getConfig();
         int barWidth = 182;
         int x = graphics.guiWidth() / 2 - 91;
         int y = graphics.guiHeight() - 32 + 3;
 
-        graphics.blitSprite(EXPERIENCE_BAR_BACKGROUND_TEXTURE, x, y, barWidth, 5);
+        boolean vanillaBarRendered = player.jumpableVehicle() != null
+                || (minecraft.gameMode != null && minecraft.gameMode.hasExperience());
+        if (!vanillaBarRendered) {
+            graphics.blitSprite(EXPERIENCE_BAR_BACKGROUND_TEXTURE, x, y, barWidth, 5);
+        }
 
         boolean tabPressed = minecraft.options.keyPlayerList.isDown();
+        float partialTick = deltaTracker.getGameTimeDeltaPartialTick(false);
         List<NamePlaque> namePlaques = new ArrayList<>();
 
         RELATIVE_POSITIONS_LOCK.lock();
         try {
             for (RelativePlayerLocation position : RELATIVE_POSITIONS.values()) {
-                Vec3 direction = resolveDirection(minecraft, player, position);
+                Vec3 direction = resolveDirection(minecraft, player, position, partialTick);
                 double horizontalLength = Math.sqrt(direction.x * direction.x + direction.z * direction.z);
                 if (!Double.isFinite(horizontalLength) || horizontalLength < 1.0E-8) continue;
 
-                Vec3 view = player.getViewVector(1.0F);
+                Vec3 view = player.getViewVector(partialTick);
                 double viewLength = Math.sqrt(view.x * view.x + view.z * view.z);
                 if (!Double.isFinite(viewLength) || viewLength < 1.0E-8) continue;
 
@@ -141,7 +165,7 @@ public final class ClientState {
                 double viewZ = view.z / viewLength;
                 double cross = viewX * dirZ - viewZ * dirX;
                 double dot = viewX * dirX + viewZ * dirZ;
-                double relativeAngle = -Math.atan2(cross, dot) * 180.0D / Math.PI;
+                double relativeAngle = Math.atan2(cross, dot) * 180.0D / Math.PI;
 
                 double horizontalFov = calculateHorizontalFov(minecraft.options.fov().get(), graphics.guiWidth(), graphics.guiHeight());
                 double progress = (relativeAngle + horizontalFov / 2.0D) / horizontalFov;
@@ -152,7 +176,7 @@ public final class ClientState {
                 int color = (opacity << 24) | (position.color() & 0xFFFFFF);
 
                 String name = playerName(minecraft, position.playerUuid());
-                if (name != null && config.showNamesOnTab && tabPressed) {
+                if (name != null && config.showNamesOnTab) {
                     namePlaques.add(new NamePlaque(markX, name, progress));
                 }
 
@@ -171,15 +195,17 @@ public final class ClientState {
             RELATIVE_POSITIONS_LOCK.unlock();
         }
 
-        if (tabPressed && config.showNamesOnTab && !namePlaques.isEmpty()) {
-            renderPlayerNamePlaques(graphics, namePlaques, y);
+        updateHudOffset(tabPressed && config.showNamesOnTab && !namePlaques.isEmpty() ? HUD_OFFSET_TOTAL : 0.0F, deltaTracker);
+        float fadeProgress = Math.round(hudOffsetCurrent / HUD_OFFSET_TOTAL * 255.0F) / 255.0F;
+        if (fadeProgress > 0.0F && config.showNamesOnTab && !namePlaques.isEmpty()) {
+            renderPlayerNamePlaques(graphics, namePlaques, y, fadeProgress);
         }
     }
 
-    private static Vec3 resolveDirection(Minecraft minecraft, LocalPlayer player, RelativePlayerLocation position) {
+    private static Vec3 resolveDirection(Minecraft minecraft, LocalPlayer player, RelativePlayerLocation position, float partialTick) {
         Entity entity = minecraft.level == null ? null : minecraft.level.getPlayerByUUID(position.playerUuid());
         if (entity != null) {
-            return entity.position().subtract(player.position());
+            return entity.getPosition(partialTick).subtract(player.getPosition(partialTick));
         }
 
         Vector3f payloadDirection = position.direction();
@@ -192,7 +218,25 @@ public final class ClientState {
                 payloadDirection.y() * position.distance(),
                 payloadDirection.z() * position.distance()
         );
-        return projectedPosition.subtract(player.position());
+        return projectedPosition.subtract(player.getPosition(partialTick));
+    }
+
+    private static void updateHudOffset(float target, DeltaTracker deltaTracker) {
+        hudOffsetTarget = target;
+
+        float timeElapsedMillis = Math.max(0.0F, deltaTracker.getRealtimeDeltaTicks()) * 50.0F;
+        float adjustedDisplacement = hudOffsetLastDisplacement - hudOffsetTarget;
+        double deltaSeconds = timeElapsedMillis / 1000.0D;
+        double naturalFrequency = 120.0D;
+        double coeffA = adjustedDisplacement;
+        double coeffB = hudOffsetLastVelocity + naturalFrequency * adjustedDisplacement;
+        double exp = Math.exp(-naturalFrequency * deltaSeconds);
+        double displacement = (coeffA + coeffB * deltaSeconds) * exp;
+        double velocity = displacement * -naturalFrequency + coeffB * exp;
+
+        hudOffsetCurrent = (float) (displacement + hudOffsetTarget);
+        hudOffsetLastDisplacement = hudOffsetCurrent;
+        hudOffsetLastVelocity = (float) velocity;
     }
 
     private static int markerOpacity(ModConfig config, float distance) {
@@ -213,7 +257,7 @@ public final class ClientState {
         graphics.setColor(1.0F, 1.0F, 1.0F, 1.0F);
     }
 
-    private static void renderPlayerNamePlaques(GuiGraphics graphics, List<NamePlaque> markers, int barY) {
+    private static void renderPlayerNamePlaques(GuiGraphics graphics, List<NamePlaque> markers, int barY, float fadeProgress) {
         Font font = Minecraft.getInstance().font;
         markers.sort(Comparator.comparingDouble(marker -> Math.abs(marker.progress - 0.5D)));
 
@@ -246,9 +290,15 @@ public final class ClientState {
             int plaqueHeight = font.lineHeight + NAME_PLAQUE_PADDING_Y * 2;
             int plaqueX = marker.x - plaqueWidth / 2 + 4;
             int plaqueY = barY - plaqueHeight - NAME_PLAQUE_MARGIN;
+            int backgroundAlpha = Math.round(192.0F * fadeProgress);
+            int textAlpha = Math.round(255.0F * fadeProgress);
 
-            graphics.fill(plaqueX, plaqueY, plaqueX + plaqueWidth, plaqueY + plaqueHeight, 0xC0000000);
-            graphics.drawString(font, marker.playerName, plaqueX + NAME_PLAQUE_PADDING_X, plaqueY + NAME_PLAQUE_PADDING_Y, 0xFFFFFFFF, false);
+            if (backgroundAlpha > 0) {
+                graphics.fill(plaqueX, plaqueY, plaqueX + plaqueWidth, plaqueY + plaqueHeight, backgroundAlpha << 24);
+            }
+            if (textAlpha > 3) {
+                graphics.drawString(font, marker.playerName, plaqueX + NAME_PLAQUE_PADDING_X, plaqueY + NAME_PLAQUE_PADDING_Y, (textAlpha << 24) | 0xFFFFFF, false);
+            }
         }
     }
 

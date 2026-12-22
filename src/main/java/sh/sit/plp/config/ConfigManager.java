@@ -72,7 +72,7 @@ public final class ConfigManager {
 
     public static void sendConfig(ServerPlayer player) {
         ModConfig current = getLocalConfig();
-        if (current.sendServerConfig) {
+        if (current.sendServerConfig && player.connection.hasChannel(ModConfigPayload.TYPE)) {
             PacketDistributor.sendToPlayer(player, new ModConfigPayload(current.copy()));
         }
     }

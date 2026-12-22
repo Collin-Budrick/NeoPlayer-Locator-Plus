@@ -48,7 +48,7 @@ public class PlayerLocatorPlus {
         NeoForge.EVENT_BUS.addListener(this::onRegisterCommands);
 
         if (FMLEnvironment.dist == Dist.CLIENT) {
-            ClientEvents.init();
+            ClientEvents.init(modEventBus);
         }
 
         LOGGER.info("NeoPlayer Locator Plus initialized for NeoForge");

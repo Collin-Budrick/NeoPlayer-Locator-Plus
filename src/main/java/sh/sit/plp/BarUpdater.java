@@ -43,6 +43,8 @@ public final class BarUpdater {
     }
 
     public static void fullResend(ServerPlayer player) {
+        if (!canReceiveLocations(player)) return;
+
         ModConfig config = ConfigManager.getConfig();
         List<RelativePlayerLocation> relativePositions = new ArrayList<>();
         StoredPlayerPosition self = new StoredPlayerPosition(player);
@@ -70,6 +72,8 @@ public final class BarUpdater {
         Map<UUID, StoredPlayerPosition> currentPositions = getPositions(server);
 
         for (ServerPlayer player : server.getPlayerList().getPlayers()) {
+            if (!canReceiveLocations(player)) continue;
+
             StoredPlayerPosition previousPlayer = previousPositions.get(player.getUUID());
             int maxDistance = config.maxDistance;
 
@@ -138,6 +142,8 @@ public final class BarUpdater {
     }
 
     public static void sendFakePlayers(ServerPlayer player) {
+        if (!canReceiveLocations(player)) return;
+
         ModConfig config = ConfigManager.getConfig();
         ThreadLocalRandom random = ThreadLocalRandom.current();
         List<RelativePlayerLocation> positions = new ArrayList<>();
@@ -152,6 +158,10 @@ public final class BarUpdater {
         }
 
         PacketDistributor.sendToPlayer(player, new PlayerLocationsPayload(positions, Collections.emptyList(), false));
+    }
+
+    private static boolean canReceiveLocations(ServerPlayer player) {
+        return player.connection.hasChannel(PlayerLocationsPayload.TYPE);
     }
 
     private static Map<UUID, StoredPlayerPosition> getPositions(MinecraftServer server) {
